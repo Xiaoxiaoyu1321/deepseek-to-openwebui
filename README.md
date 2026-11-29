@@ -5,6 +5,9 @@
 
 纯 Python 标准库实现，无第三方依赖，Python 3.9+。
 
+> 本项目由 **DeepSeek Harness** 开发，基于 [Apache License 2.0](LICENSE) 开源。
+
+
 ## 快速开始
 
 ```bash
@@ -27,6 +30,7 @@
 DeepSeek → OpenWebUI 聊天记录转换
 Version : 1.0 (Build 20261129)
 By Xiaoxiaoyu1321
+开发：DeepSeek Harness · 许可：Apache License 2.0
 输入文件：~/deepseek_data-2026-11-29.zip
 目标文件：~/output.json
 正在解析文件..........
@@ -236,6 +240,16 @@ ds2owui/cli.py        交互式命令行
 samples/              测试用的导出包
 tests/                单元测试
 ```
+
+## 开源许可
+
+本项目基于 [Apache License 2.0](LICENSE) 发布。
+
+- 开发：本项目由 **DeepSeek Harness** 完成开发（需求调研、格式分析、编码、
+  测试与烧机压测），提交历史可追溯；
+- 版权：Copyright 2026 Xiaoxiaoyu1321，详见 [NOTICE](NOTICE)；
+- 你可以自由使用、修改、分发，但需保留版权与许可声明；分发修改版本时请附上
+  `LICENSE` 与 `NOTICE`。
 
 ## 关于隐私
 

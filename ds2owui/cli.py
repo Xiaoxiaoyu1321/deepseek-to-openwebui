@@ -235,6 +235,7 @@ def _print_banner(input_path: str, output_path: str) -> None:
     print("DeepSeek → OpenWebUI 聊天记录转换")
     print("Version : %s (Build %s)" % (__version__, __build__))
     print("By %s" % __author__)
+    print("开发：DeepSeek Harness · 许可：Apache License 2.0")
     print("输入文件：%s" % _pretty_path(input_path))
     print("目标文件：%s" % _pretty_path(output_path))
 
