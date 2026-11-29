@@ -81,18 +81,20 @@ def build_chat(
         timestamp = max(timestamp, previous_ts)
         previous_ts = timestamp
 
+        # OpenWebUI 的导入只接受 user / assistant 两种角色；system 等按用户消息保留。
+        role = "assistant" if message.role == "assistant" else "user"
         content, sources = _render_message(message, warnings)
         entry: Dict[str, Any] = {
             "id": new_id,
             "parentId": parent_id,
             "childrenIds": [],
-            "role": message.role,
+            "role": role,
             "content": content,
             # 导入的是已经结束的历史记录，done 一律为 True，中断状态写在正文里。
             "done": True,
             "timestamp": timestamp,
         }
-        if message.role == "assistant":
+        if role == "assistant":
             entry["model"] = model
         if sources:
             entry["sources"] = sources
@@ -106,6 +108,8 @@ def build_chat(
     current_id = id_map.get(conversation.current_message_id or "")
     if current_id is None:
         current_id = id_map[conversation.messages[-1].id]
+    else:
+        current_id = _descend_to_leaf(messages, current_id)
 
     created_at = _epoch(conversation.inserted_at)
     if created_at is None:
@@ -264,7 +268,7 @@ def _details(kind: Optional[str], summary: str, body: str) -> str:
 
 
 def _render_files(fragment: Fragment) -> Optional[str]:
-    files = [item for item in (fragment.raw.get("files") or []) if isinstance(item, dict)]
+    files = [item for item in _as_list(fragment.raw.get("files")) if isinstance(item, dict)]
     if not files:
         return None
     lines = ["**附件**"]
@@ -294,8 +298,8 @@ def _render_partial_read(fragment: Fragment) -> str:
 
 
 def _render_search(fragment: Fragment) -> str:
-    queries = [str(q).strip() for q in (fragment.raw.get("queries") or []) if str(q).strip()]
-    results = [r for r in (fragment.raw.get("results") or []) if isinstance(r, dict)]
+    queries = [str(q).strip() for q in _as_list(fragment.raw.get("queries")) if str(q).strip()]
+    results = [r for r in _as_list(fragment.raw.get("results")) if isinstance(r, dict)]
     lines = []
     if queries:
         lines.append("**搜索词**：" + "、".join(queries))
@@ -308,7 +312,7 @@ def _render_search(fragment: Fragment) -> str:
 
 
 def _render_image_search(fragment: Fragment) -> str:
-    results = [r for r in (fragment.raw.get("results") or []) if isinstance(r, dict)]
+    results = [r for r in _as_list(fragment.raw.get("results")) if isinstance(r, dict)]
     lines = []
     for index, result in enumerate(results, 1):
         lines.append(_link_line(index, result.get("title"), result.get("source_page_url")))
@@ -318,7 +322,7 @@ def _render_image_search(fragment: Fragment) -> str:
 
 
 def _render_read_link(fragment: Fragment) -> str:
-    results = [r for r in (fragment.raw.get("results") or []) if isinstance(r, dict)]
+    results = [r for r in _as_list(fragment.raw.get("results")) if isinstance(r, dict)]
     lines = [_link_line(index, r.get("title"), r.get("url")) for index, r in enumerate(results, 1)]
     return _details(None, "🔗 读取链接", "\n".join(lines) or "（没有读取到有效内容）")
 
@@ -344,6 +348,12 @@ def _render_unknown(fragment: Fragment) -> str:
     return _details(None, "⚙️ %s" % label, body)
 
 
+def _as_list(value: Any) -> List[Any]:
+    """把可能被人为破坏成非列表的字段安全地当成列表用。"""
+
+    return value if isinstance(value, list) else []
+
+
 def _link_line(index: int, title: Any, url: Any) -> str:
     text = str(title or url or "未命名结果")
     link = str(url or "")
@@ -362,7 +372,7 @@ def _collect_sources(
     list_key: str,
     url_key: str,
 ) -> None:
-    for result in fragment.raw.get(list_key) or []:
+    for result in _as_list(fragment.raw.get(list_key)):
         if not isinstance(result, dict):
             continue
         _append_source(
@@ -392,6 +402,20 @@ def _append_source(sources: List[Dict[str, Any]], seen: set, url: str, title: st
 # --------------------------------------------------------------------------- #
 # 辅助
 # --------------------------------------------------------------------------- #
+
+
+def _descend_to_leaf(messages: Dict[str, Dict[str, Any]], message_id: str) -> str:
+    """``currentId`` 必须是叶子；数据有歧义时（如重复 id）沿最后一个子节点往下找。"""
+
+    for _ in range(len(messages)):
+        message = messages.get(message_id)
+        if message is None:
+            return message_id
+        children = message.get("childrenIds") or []
+        if not children:
+            return message_id
+        message_id = children[-1]
+    return message_id
 
 
 def _message_id(conversation_id: str, message_id: str) -> str:

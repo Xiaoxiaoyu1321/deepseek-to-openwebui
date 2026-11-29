@@ -236,6 +236,23 @@ class FragmentRenderTest(unittest.TestCase):
         self.assertTrue(message["done"])
         self.assertIn("DeepSeek 状态：INCOMPLETE", message["content"])
 
+    def test_system_role_becomes_user(self):
+        message, _, _ = self._render("system", [("REQUEST", {"content": "系统提示"})])
+        self.assertEqual(message["role"], "user")
+
+    def test_current_id_mid_chain_moves_to_leaf(self):
+        messages = [
+            _message("1", None, "user", [("REQUEST", {"content": "a"})]),
+            _message("2", "1", "assistant", [("RESPONSE", {"content": "b"})]),
+        ]
+        conversation = _conversation(messages)
+        conversation.current_message_id = "1"
+        chat, _warnings, _repairs = build_chat(conversation)
+        history = chat["chat"]["history"]
+        leaf = history["messages"][history["currentId"]]
+        self.assertEqual(leaf["childrenIds"], [])
+        self.assertEqual(leaf["role"], "assistant")
+
     def test_unknown_fragment_warns(self):
         message, warnings, _ = self._render("assistant", [("MAGIC", {"foo": "bar"})])
         self.assertIn("未识别的片段类型：MAGIC", warnings)

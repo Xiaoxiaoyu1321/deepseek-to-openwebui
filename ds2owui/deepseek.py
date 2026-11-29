@@ -231,7 +231,8 @@ def _build_conversation(
             unknown_roles.add(raw_role or "<空>")
 
         fragments = []
-        for frag in raw.get("fragments") or []:
+        raw_fragments = raw.get("fragments")
+        for frag in raw_fragments if isinstance(raw_fragments, list) else []:
             if not isinstance(frag, dict):
                 continue
             fragments.append(Fragment(type=str(frag.get("type") or "").upper(), raw=frag))
