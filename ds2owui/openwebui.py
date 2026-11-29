@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from .deepseek import Conversation, Fragment, Message
+from .deepseek import Conversation, Fragment, Message, conversation_date_range
 
 DEFAULT_MODEL = "deepseek-chat"
 
@@ -27,6 +27,14 @@ _THINK_SUMMARY = "已深度思考"
 _MAX_SOURCES = 60
 _MAX_DOCUMENT = 800
 
+# 非 FINISHED 状态在正文末尾补一句说明，避免看起来像正常结束。
+_STATUS_NOTES = {
+    "INCOMPLETE": "这条回复没有正常结束",
+    "TIMEOUT": "这条回复因超时中断",
+    "CONTENT_FILTER": "这条回复被内容安全策略拦截",
+    "CONTEXT_LENGTH_EXCEEDED": "这条回复因超出上下文长度而中断",
+}
+
 
 def build_export(
     conversations: List[Conversation], model: str = DEFAULT_MODEL
@@ -35,29 +43,38 @@ def build_export(
 
     chats = []
     warnings: List[str] = []
+    repaired = 0
     for conversation in conversations:
-        chat, chat_warnings = build_chat(conversation, model=model)
+        chat, chat_warnings, repairs = build_chat(conversation, model=model)
         warnings.extend(chat_warnings)
+        repaired += repairs
         if chat is not None:
             chats.append(chat)
+    if repaired:
+        warnings.append(
+            "修复了 %d 处断开的父消息链接（DeepSeek 导出中部分轮次的 parent_id 为空）。" % repaired
+        )
     return chats, warnings
 
 
 def build_chat(
     conversation: Conversation, model: str = DEFAULT_MODEL
-) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+) -> Tuple[Optional[Dict[str, Any]], List[str], int]:
+    """返回 ``(聊天对象, 警告列表, 修复的父链接数)``。"""
+
     warnings: List[str] = []
     if not conversation.messages:
-        return None, ["会话「%s」没有消息，已跳过。" % (conversation.title or conversation.id)]
+        return None, ["会话「%s」没有消息，已跳过。" % (conversation.title or conversation.id)], 0
 
     id_map = {message.id: _message_id(conversation.id, message.id) for message in conversation.messages}
+    parents, repairs = _resolve_parents(conversation.messages, id_map)
     children: Dict[str, List[str]] = {new_id: [] for new_id in id_map.values()}
 
     messages: Dict[str, Dict[str, Any]] = {}
     previous_ts = _epoch(conversation.inserted_at)
     for message in conversation.messages:
         new_id = id_map[message.id]
-        parent_id = id_map.get(message.parent_id) if message.parent_id is not None else None
+        parent_id = parents.get(message.id)
         timestamp = _epoch(message.inserted_at)
         if timestamp is None:
             timestamp = previous_ts
@@ -71,8 +88,9 @@ def build_chat(
             "childrenIds": [],
             "role": message.role,
             "content": content,
+            # 导入的是已经结束的历史记录，done 一律为 True，中断状态写在正文里。
+            "done": True,
             "timestamp": timestamp,
-            "done": message.done,
         }
         if message.role == "assistant":
             entry["model"] = model
@@ -87,7 +105,7 @@ def build_chat(
 
     current_id = id_map.get(conversation.current_message_id or "")
     if current_id is None:
-        current_id = _last_message_id(conversation, id_map)
+        current_id = id_map[conversation.messages[-1].id]
 
     created_at = _epoch(conversation.inserted_at)
     if created_at is None:
@@ -113,6 +131,7 @@ def build_chat(
             "updated_at": updated_at,
         },
         warnings,
+        repairs,
     )
 
 
@@ -125,18 +144,52 @@ def write_export(chats: List[Dict[str, Any]], path: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# 消息树
+# --------------------------------------------------------------------------- #
+
+
+def _resolve_parents(
+    messages: List[Message], id_map: Dict[str, str]
+) -> Tuple[Dict[str, Optional[str]], int]:
+    """计算 ``消息 id -> 新 parentId``。
+
+    DeepSeek 的导出里，同一会话中较早轮次的 ``parent_id`` 偶尔会变成 ``null``，
+    使一个会话出现多棵树；OpenWebUI 只会显示 ``currentId`` 所在的那条链。
+    这里把这类「断根」按原始顺序接回上一条消息，其余父子关系保持不变。
+    """
+
+    positions = {message.id: index for index, message in enumerate(messages)}
+    parents: Dict[str, Optional[str]] = {}
+    repaired = 0
+    for index, message in enumerate(messages):
+        parent = message.parent_id
+        if parent is None:
+            if index == 0:
+                parents[message.id] = None
+                continue
+            parent = messages[index - 1].id
+            repaired += 1
+        elif positions.get(parent, len(messages)) >= index:
+            # 理论上不该出现；避免把消息挂到后面的消息上形成环。
+            if index == 0:
+                parents[message.id] = None
+                continue
+            parent = messages[index - 1].id
+            repaired += 1
+        parents[message.id] = id_map[parent]
+    return parents, repaired
+
+
+# --------------------------------------------------------------------------- #
 # 消息内容
 # --------------------------------------------------------------------------- #
 
 
 def _render_message(message: Message, warnings: List[str]) -> Tuple[str, List[Dict[str, Any]]]:
     sources: List[Dict[str, Any]] = []
-    if message.role == "user":
-        return _join_text([f.content for f in message.fragments if f.type == "REQUEST"]) or "(空消息)", sources
-
+    seen_sources = set()
     blocks: List[str] = []
     think_buffer: List[str] = []
-    seen_sources = set()
 
     def flush_think() -> None:
         if think_buffer:
@@ -144,34 +197,60 @@ def _render_message(message: Message, warnings: List[str]) -> Tuple[str, List[Di
             think_buffer.clear()
 
     for fragment in message.fragments:
-        if fragment.type == "THINK":
+        kind = fragment.type
+        if kind == "THINK":
             text = fragment.content.strip()
             if text:
                 think_buffer.append(text)
             continue
+
         flush_think()
-        if fragment.type == "RESPONSE":
+        if kind in ("REQUEST", "RESPONSE", "TEMPLATE_RESPONSE"):
             text = fragment.content.strip()
             if text:
                 blocks.append(text)
-        elif fragment.type == "TOOL_SEARCH":
+        elif kind == "FILE":
+            block = _render_files(fragment)
+            if block:
+                blocks.append(block)
+        elif kind == "CONTENT_RISK":
+            blocks.append(_render_content_risk(fragment))
+        elif kind == "PARTIAL_FILE_READ":
+            blocks.append(_render_partial_read(fragment))
+        elif kind == "TOOL_SEARCH":
             blocks.append(_render_search(fragment))
-            _collect_sources(fragment, sources, seen_sources)
-        elif fragment.type == "TOOL_OPEN":
+            _collect_sources(fragment, sources, seen_sources, "results", "url")
+        elif kind == "TOOL_IMAGE_SEARCH":
+            blocks.append(_render_image_search(fragment))
+            _collect_sources(fragment, sources, seen_sources, "results", "source_page_url")
+        elif kind == "TOOL_OPEN":
             blocks.append(_render_open(fragment))
-            _collect_open_source(fragment, sources, seen_sources)
+            _append_source(
+                sources,
+                seen_sources,
+                url=str(fragment.raw.get("url") or ""),
+                title=str(fragment.raw.get("title") or ""),
+                snippet=str(fragment.raw.get("snippet") or ""),
+            )
+        elif kind == "READ_LINK":
+            blocks.append(_render_read_link(fragment))
+            _collect_sources(fragment, sources, seen_sources, "results", "url")
         else:
-            warnings.append("未识别的片段类型：%s" % (fragment.type or "<空>"))
+            warnings.append("未识别的片段类型：%s" % (kind or "<空>"))
             blocks.append(_render_unknown(fragment))
     flush_think()
+
+    if message.status.upper() != "FINISHED":
+        blocks.append(_status_note(message.status))
 
     if not blocks:
         return "(空消息)", sources
     return "\n\n".join(blocks), sources[:_MAX_SOURCES]
 
 
-def _join_text(parts: List[str]) -> str:
-    return "\n\n".join(part.strip() for part in parts if isinstance(part, str) and part.strip())
+def _status_note(status: str) -> str:
+    description = _STATUS_NOTES.get(status.upper(), "这条回复没有正常结束")
+    return "> ⚠️ %s（DeepSeek 状态：%s）" % (description, status or "未知")
 
 
 def _details(kind: Optional[str], summary: str, body: str) -> str:
@@ -184,6 +263,36 @@ def _details(kind: Optional[str], summary: str, body: str) -> str:
     return "<details%s>\n<summary>%s</summary>\n\n%s\n\n</details>" % (attribute, summary, body)
 
 
+def _render_files(fragment: Fragment) -> Optional[str]:
+    files = [item for item in (fragment.raw.get("files") or []) if isinstance(item, dict)]
+    if not files:
+        return None
+    lines = ["**附件**"]
+    for item in files:
+        name = str(item.get("file_name") or "未命名文件")
+        meta = []
+        if item.get("is_image") and item.get("width") and item.get("height"):
+            meta.append("%s×%s" % (item["width"], item["height"]))
+        size = _human_size(item.get("file_size"))
+        if size:
+            meta.append(size)
+        icon = "🖼" if item.get("is_image") else "📄"
+        lines.append("- %s `%s`%s" % (icon, name, "（%s）" % "，".join(meta) if meta else ""))
+    return "\n".join(lines)
+
+
+def _render_content_risk(fragment: Fragment) -> str:
+    text = fragment.content.strip() or "内容存在风险提示"
+    return "> ⚠️ %s" % text
+
+
+def _render_partial_read(fragment: Fragment) -> str:
+    ratio = fragment.raw.get("ratio")
+    if isinstance(ratio, (int, float)):
+        return "> ⚠️ 附件内容仅读取了 %.1f%%，回复可能不完整。" % float(ratio)
+    return "> ⚠️ 附件内容没有完整读取，回复可能不完整。"
+
+
 def _render_search(fragment: Fragment) -> str:
     queries = [str(q).strip() for q in (fragment.raw.get("queries") or []) if str(q).strip()]
     results = [r for r in (fragment.raw.get("results") or []) if isinstance(r, dict)]
@@ -193,11 +302,25 @@ def _render_search(fragment: Fragment) -> str:
     if results:
         lines.append("**搜索结果**：")
         for index, result in enumerate(results, 1):
-            title = str(result.get("title") or result.get("url") or "未命名结果")
-            url = str(result.get("url") or "")
-            lines.append("%d. [%s](%s)" % (index, title, url) if url else "%d. %s" % (index, title))
+            lines.append(_link_line(index, result.get("title"), result.get("url")))
     summary = "🔍 联网搜索" + ("：%s" % queries[0] if queries else "")
-    return _details(None, summary, "\n".join(lines) or "（无结果）")
+    return _details(None, summary, "\n".join(lines) or "（没有搜索结果）")
+
+
+def _render_image_search(fragment: Fragment) -> str:
+    results = [r for r in (fragment.raw.get("results") or []) if isinstance(r, dict)]
+    lines = []
+    for index, result in enumerate(results, 1):
+        lines.append(_link_line(index, result.get("title"), result.get("source_page_url")))
+    status = str(fragment.raw.get("status") or "").upper()
+    summary = "🖼 图片搜索" + ("（失败）" if status and status != "FINISHED" and not lines else "")
+    return _details(None, summary, "\n".join(lines) or "（没有图片搜索结果）")
+
+
+def _render_read_link(fragment: Fragment) -> str:
+    results = [r for r in (fragment.raw.get("results") or []) if isinstance(r, dict)]
+    lines = [_link_line(index, r.get("title"), r.get("url")) for index, r in enumerate(results, 1)]
+    return _details(None, "🔗 读取链接", "\n".join(lines) or "（没有读取到有效内容）")
 
 
 def _render_open(fragment: Fragment) -> str:
@@ -221,27 +344,34 @@ def _render_unknown(fragment: Fragment) -> str:
     return _details(None, "⚙️ %s" % label, body)
 
 
-def _collect_sources(fragment: Fragment, sources: List[Dict[str, Any]], seen: set) -> None:
-    for result in fragment.raw.get("results") or []:
+def _link_line(index: int, title: Any, url: Any) -> str:
+    text = str(title or url or "未命名结果")
+    link = str(url or "")
+    return "%d. [%s](%s)" % (index, text, link) if link else "%d. %s" % (index, text)
+
+
+# --------------------------------------------------------------------------- #
+# sources
+# --------------------------------------------------------------------------- #
+
+
+def _collect_sources(
+    fragment: Fragment,
+    sources: List[Dict[str, Any]],
+    seen: set,
+    list_key: str,
+    url_key: str,
+) -> None:
+    for result in fragment.raw.get(list_key) or []:
         if not isinstance(result, dict):
             continue
         _append_source(
             sources,
             seen,
-            url=str(result.get("url") or ""),
+            url=str(result.get(url_key) or ""),
             title=str(result.get("title") or ""),
             snippet=str(result.get("snippet") or ""),
         )
-
-
-def _collect_open_source(fragment: Fragment, sources: List[Dict[str, Any]], seen: set) -> None:
-    _append_source(
-        sources,
-        seen,
-        url=str(fragment.raw.get("url") or ""),
-        title=str(fragment.raw.get("title") or ""),
-        snippet=str(fragment.raw.get("snippet") or ""),
-    )
 
 
 def _append_source(sources: List[Dict[str, Any]], seen: set, url: str, title: str, snippet: str) -> None:
@@ -268,25 +398,29 @@ def _message_id(conversation_id: str, message_id: str) -> str:
     return str(uuid.uuid5(_ID_NAMESPACE, "%s:%s" % (conversation_id, message_id)))
 
 
-def _last_message_id(conversation: Conversation, id_map: Dict[str, str]) -> str:
-    last = conversation.messages[-1]
-    return id_map[last.id]
-
-
 def _epoch(value: Optional[datetime]) -> int:
     if value is None:
         return 0
     return int(value.timestamp())
 
 
+def _human_size(value: Any) -> str:
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if size <= 0:
+        return ""
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return ("%d %s" % (size, unit)) if unit == "B" else ("%.1f %s" % (size, unit))
+        size /= 1024.0
+    return ""
+
+
 def conversation_summary(conversation: Conversation) -> str:
     """命令行列表里显示的一行：``[20261129] 广州今日天气晴朗``。"""
 
-    start, _end = _conversation_dates(conversation)
-    return "[%s] %s" % (start.strftime("%Y%m%d") if start else "未知日期", conversation.title or "未命名对话")
-
-
-def _conversation_dates(conversation: Conversation):
-    from .deepseek import conversation_date_range
-
-    return conversation_date_range(conversation)
+    start, _end = conversation_date_range(conversation)
+    stamp = start.strftime("%Y%m%d") if start else "未知日期"
+    return "[%s] %s" % (stamp, conversation.title or "未命名对话")

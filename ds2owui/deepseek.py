@@ -35,6 +35,17 @@ class ExportError(Exception):
     """导出包无法读取，或内容不符合 DeepSeek 导出格式。"""
 
 
+def clean_title(value: Any, limit: int = 120) -> str:
+    """标题里的换行、连续空白和控制字符会让列表/导入后的标题很难看，这里压平。"""
+
+    text = str(value or "")
+    text = "".join(" " if char.isspace() or ord(char) < 32 else char for char in text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
 @dataclass
 class Fragment:
     """消息里的一个片段，``raw`` 保留原始字段以便上层按需取用。"""
@@ -135,7 +146,7 @@ def load(path: str) -> Export:
         for item in index:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
-            titles[str(item["id"])] = str(item.get("title") or "")
+            titles[str(item["id"])] = clean_title(item.get("title"))
             pinned[str(item["id"])] = bool(item.get("pinned"))
 
     conversations = []
@@ -246,7 +257,7 @@ def _build_conversation(
     current = payload.get("current_message_id")
     return Conversation(
         id=conversation_id,
-        title=(titles.get(conversation_id) or str(payload.get("title") or "")).strip(),
+        title=clean_title(titles.get(conversation_id) or payload.get("title")),
         pinned=bool(payload.get("pinned", pinned.get(conversation_id, False))),
         inserted_at=parse_timestamp(payload.get("inserted_at")),
         updated_at=parse_timestamp(payload.get("updated_at")),

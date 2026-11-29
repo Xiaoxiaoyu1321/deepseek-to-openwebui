@@ -68,6 +68,19 @@ class LoadSampleTest(unittest.TestCase):
                 deepseek.load(path)
 
 
+class TitleTest(unittest.TestCase):
+    def test_collapses_newlines_and_spaces(self):
+        self.assertEqual(deepseek.clean_title("第一行\n第二行   多了空格"), "第一行 第二行 多了空格")
+
+    def test_strips_control_characters(self):
+        self.assertEqual(deepseek.clean_title("abc\x00\x1fdef"), "abc def")
+
+    def test_truncates_long_titles(self):
+        title = deepseek.clean_title("长" * 200)
+        self.assertEqual(len(title), 120)
+        self.assertTrue(title.endswith("…"))
+
+
 class TimestampTest(unittest.TestCase):
     def test_iso_with_z(self):
         parsed = deepseek.parse_timestamp("2026-11-29T04:19:08.087Z")
