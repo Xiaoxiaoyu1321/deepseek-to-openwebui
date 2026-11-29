@@ -18,9 +18,13 @@ from typing import Any, List, Optional, Sequence, Tuple
 from . import __author__, __build__, __version__
 from .deepseek import Conversation, ExportError, conversation_date_range, load
 from .openwebui import DEFAULT_MODEL, build_export, conversation_summary, write_export
+from .validate import validate_chats
 
 MENU_ALL = 1
 MENU_RANGE = 2
+
+# 匹配列表最多展示多少条，避免大导出刷屏。
+LIST_LIMIT = 30
 
 DATE_FORMATS = ("%Y%m%d", "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y %m %d")
 
@@ -73,8 +77,18 @@ def _run(args: argparse.Namespace) -> int:
         print("没有可导出的对话，未生成文件。")
         return 0
 
+    problems = validate_chats(chats)
+    if problems:
+        print("\n生成的数据没有通过自检，未写出文件：", file=sys.stderr)
+        for problem in problems[:20]:
+            print(" - %s" % problem, file=sys.stderr)
+        if len(problems) > 20:
+            print(" …… 其余 %d 条问题略。" % (len(problems) - 20), file=sys.stderr)
+        return 1
+
     for index, conversation in enumerate(selected, 1):
         print("[%d/%d] %s" % (index, len(selected), conversation_summary(conversation)))
+    total_messages = sum(len(item["chat"]["history"]["messages"]) for item in chats)
 
     parent = os.path.dirname(output_path)
     if parent and not os.path.isdir(parent):
@@ -82,7 +96,10 @@ def _run(args: argparse.Namespace) -> int:
     write_export(chats, output_path)
 
     print("\n导出完成。")
-    print("文件已保存到 %s" % _pretty_path(output_path))
+    print(
+        "文件已保存到 %s（%d 个对话，%d 条消息）"
+        % (_pretty_path(output_path), len(chats), total_messages)
+    )
     return 0
 
 
@@ -142,8 +159,10 @@ def _select_by_range(
         print("%s ~ %s 之间没有匹配项。" % (start.strftime("%Y%m%d"), end.strftime("%Y%m%d")))
         return []
     print("找到 %d 个匹配项：" % len(matched))
-    for index, conversation in enumerate(matched, 1):
+    for index, conversation in enumerate(matched[:LIST_LIMIT], 1):
         print("%d.%s" % (index, conversation_summary(conversation)))
+    if len(matched) > LIST_LIMIT:
+        print("…… 其余 %d 个未列出，仍会全部导出。" % (len(matched) - LIST_LIMIT))
 
     if assume_yes:
         return matched

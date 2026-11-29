@@ -11,5 +11,5 @@ venv/
 *_openwebui.json
 
 # 私有导出包（含个人数据的测试文件不入库）
-samples/private_*
-samples/secret_*
+samples/private*
+samples/secret*
